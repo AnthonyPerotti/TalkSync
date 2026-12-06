@@ -1,0 +1,61 @@
+# A cada commit na main: calcula a próxima versão (última tag + 1),
+# gera o TalkSync.exe e publica um release no GitHub com ele anexado.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# um release por vez, na ordem dos commits, para a numeração nunca repetir
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Calcular a próxima versão
+        id: ver
+        shell: bash
+        run: |
+          git fetch --tags --force
+          base=$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')")
+          last=$(git tag -l "v$base.*" | sed "s/^v$base\.//" | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+          next=$(( ${last:-0} + 1 ))
+          version="$base.$next"
+          echo "Versão: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Aplicar a versão
+        run: npm version ${{ steps.ver.outputs.version }} --no-git-tag-version --allow-same-version
+
+      - name: Gerar TalkSync.exe
+        run: npm run build
+
+      - name: Publicar release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/TalkSync.exe \
+            --target "$GITHUB_SHA" \
+            --title "TalkSync v$VERSION" \
+            --generate-notes

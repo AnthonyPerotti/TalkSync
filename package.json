@@ -1,0 +1,23 @@
+{
+  "name": "talksync",
+  "version": "0.1.0",
+  "description": "Intercomunicador de voz pela rede local, direto no navegador (PC e celular).",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "build": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "selfsigned": "^2.4.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6",
+    "resedit": "1.7.2"
+  }
+}

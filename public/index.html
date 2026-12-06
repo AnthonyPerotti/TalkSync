@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0E1013">
+<title>TalkSync — Intercomunicador</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+<header class="topbar">
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/></svg>
+    <span>TalkSync</span>
+    <small class="version" id="version"></small>
+  </div>
+  <div class="server-chip" id="serverChip">
+    <span class="dot" id="connDot"></span>
+    <span id="connText">Conectando…</span>
+  </div>
+</header>
+
+<!-- ============ ENTRADA ============ -->
+<main id="screenLogin" class="screen center">
+  <div class="card login">
+    <div>
+      <h1 id="loginTitle">Entrar no intercomunicador</h1>
+      <p class="muted">Escolha como você vai aparecer para os outros e quais dispositivos de áudio usar.</p>
+    </div>
+    <div id="secureWarning" class="alert" hidden>
+      O navegador só libera o microfone em conexão segura. Abra este site pelo endereço <b>https://</b> mostrado no servidor.
+    </div>
+    <div id="micWarning" class="alert" hidden></div>
+    <label class="field">Seu nome
+      <input id="nameInput" maxlength="32" autocomplete="nickname" placeholder="Ex.: Recepção, Carla, Estúdio 2">
+    </label>
+    <label class="field">Microfone
+      <select id="micSelect"></select>
+    </label>
+    <div class="meter" data-meter aria-hidden="true"></div>
+    <label class="field" id="spkField">Saída de áudio
+      <select id="spkSelect"></select>
+    </label>
+    <p class="hint" id="spkHint" hidden>Este navegador não permite escolher a saída de áudio. O som sai pelo dispositivo padrão do aparelho.</p>
+    <div class="row">
+      <button type="button" class="btn ghost grow1" id="testBtn">Testar som</button>
+      <button type="button" class="btn primary grow2" id="enterBtn" disabled>Entrar</button>
+    </div>
+  </div>
+</main>
+
+<!-- ============ SALAS ============ -->
+<main id="screenLobby" class="screen page" hidden>
+  <div class="page-head">
+    <div>
+      <h1>Salas</h1>
+      <p class="muted">Olá, <span id="helloName"></span>. Entre em uma sala para falar com quem está nela.</p>
+    </div>
+    <button type="button" class="btn subtle" id="profileBtn">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      Nome e dispositivos
+    </button>
+  </div>
+
+  <form class="card create-room" id="createForm">
+    <label class="field grow">Nova sala
+      <input id="roomInput" maxlength="40" placeholder="Nome da sala (ex.: Palco, Cozinha)">
+    </label>
+    <button type="submit" class="btn primary">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      Criar sala
+    </button>
+  </form>
+
+  <div id="roomGrid" class="room-grid"></div>
+  <div id="noRooms" class="empty">
+    <p><b>Nenhuma sala ainda.</b></p>
+    <p class="muted">Crie a primeira sala acima. Ela aparece na hora para todo mundo conectado.</p>
+  </div>
+</main>
+
+<!-- ============ DENTRO DA SALA ============ -->
+<main id="screenRoom" class="screen page" hidden>
+  <div class="page-head">
+    <div>
+      <p class="eyebrow">Sala</p>
+      <h1 id="roomName"></h1>
+    </div>
+    <button type="button" class="btn danger-ghost" id="leaveBtn">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
+      Sair da sala
+    </button>
+  </div>
+
+  <button type="button" class="btn primary unlock" id="unlockBtn" hidden>Toque aqui para ativar o som</button>
+
+  <div id="tiles" class="tiles"></div>
+
+  <section class="card settings" id="settingsPanel" hidden>
+    <label class="field">Microfone
+      <select id="micSelect2"></select>
+      <span class="meter small" data-meter aria-hidden="true"></span>
+    </label>
+    <label class="field" id="spkField2">Saída de áudio
+      <select id="spkSelect2"></select>
+    </label>
+    <div class="field">Modo de fala
+      <div class="segmented" role="group" aria-label="Modo de fala">
+        <button type="button" id="modeOpen">Microfone aberto</button>
+        <button type="button" id="modePtt">Aperte para falar</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="controlbar">
+    <button type="button" class="btn big" id="selfMuteBtn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4"/></svg>
+      <span>Me mutar</span>
+    </button>
+    <button type="button" class="btn big ptt" id="pttBtn" hidden>Segure para falar</button>
+    <button type="button" class="btn big subtle" id="settingsBtn" aria-expanded="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      Dispositivos
+    </button>
+  </div>
+  <p class="hint center-text" id="pttHint" hidden>Dica: no computador, segure a barra de espaço para falar.</p>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="audioSink" hidden></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
