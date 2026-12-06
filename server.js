@@ -8,12 +8,21 @@ const http = require('http');
 const https = require('https');
 const os = require('os');
 const crypto = require('crypto');
+const net = require('net');
 const { WebSocketServer } = require('ws');
 
-// portas altas e pouco usadas, para não brigar com outros programas
-const HTTPS_PORT = Number(process.env.PORT || 41443);
-const HTTP_PORT = Number(process.env.HTTP_PORT || 41080);
 const VERSION = require('./package.json').version;
+
+// Nome na rede local: https://talksync.local (anunciado por mDNS)
+const HOST_LABEL = (process.env.TALKSYNC_HOST || 'talksync').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'talksync';
+const MDNS_NAME = HOST_LABEL + '.local';
+
+// Porta principal: 443 (padrão do HTTPS, dispensa ":porta" no endereço); se estiver
+// ocupada, 41443. Ela aceita HTTPS e HTTP na mesma porta.
+const MAIN_PORTS = process.env.PORT ? [Number(process.env.PORT)] : [443, 41443];
+// Porta 80: só para quem digitar sem "https://" (redireciona). Opcional.
+const REDIRECT_PORT = Number(process.env.HTTP_PORT || 80);
+let PORT = null; // definida ao iniciar
 
 // Rodando como TalkSync.exe (Node "single executable")? Então o site vem
 // embutido no executável e a pasta certs fica ao lado do .exe.
@@ -44,26 +53,50 @@ process.on('uncaughtException', (e) => fatal('Erro inesperado: ' + (e && e.stack
 
 // ---------- utilidades ----------
 
-function lanAddresses() {
+function lanInterfaces() {
   const out = [];
   for (const list of Object.values(os.networkInterfaces())) {
     for (const a of list || []) {
-      if (a.family === 'IPv4' && !a.internal) out.push(a.address);
+      if (a.family === 'IPv4' && !a.internal) out.push(a);
     }
   }
   // redes domésticas/empresariais comuns primeiro (192.168.x, 10.x)
   const rank = (ip) => (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : 2);
-  return out.sort((a, b) => rank(a) - rank(b));
+  return out.sort((a, b) => rank(a.address) - rank(b.address));
 }
+const lanAddresses = () => lanInterfaces().map((a) => a.address);
+
+const ipToInt = (ip) => ip.split('.').reduce((n, p) => (n << 8) + Number(p), 0) >>> 0;
+// endereço deste PC que está na mesma rede de quem perguntou (ex.: o celular no Wi-Fi)
+function addressesFor(remoteIp) {
+  const all = lanInterfaces();
+  if (remoteIp && net.isIPv4(remoteIp)) {
+    const r = ipToInt(remoteIp);
+    const same = all.filter((a) => (ipToInt(a.address) & ipToInt(a.netmask)) === (r & ipToInt(a.netmask)));
+    if (same.length) return same.map((a) => a.address);
+  }
+  return all.map((a) => a.address);
+}
+
+const portSuffix = () => (PORT === 443 ? '' : ':' + PORT);
+const nameUrl = () => `https://${MDNS_NAME}${portSuffix()}`;
+const ipUrl = () => `https://${lanAddresses()[0] || 'localhost'}${portSuffix()}`;
 
 function loadOrCreateCert() {
   const keyFile = path.join(CERT_DIR, 'key.pem');
   const certFile = path.join(CERT_DIR, 'cert.pem');
   if (fs.existsSync(keyFile) && fs.existsSync(certFile)) {
-    return { key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) };
+    const pair = { key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) };
+    // certificado antigo, sem o nome talksync.local? gera outro
+    try {
+      if ((new crypto.X509Certificate(pair.cert).subjectAltName || '').includes('DNS:' + MDNS_NAME)) return pair;
+    } catch {
+      /* arquivo inválido: gera outro */
+    }
   }
   const selfsigned = require('selfsigned');
   const altNames = [
+    { type: 2, value: MDNS_NAME },
     { type: 2, value: 'localhost' },
     { type: 7, ip: '127.0.0.1' },
     ...lanAddresses().map((ip) => ({ type: 7, ip })),
@@ -256,18 +289,55 @@ function handle(c, msg) {
 
 // ---------- servidores ----------
 
+// /info e /qr.svg: endereço para convidar outras pessoas (usados pelo site)
+let qrSvg = null;
+function handleRequest(req, res) {
+  const p = (req.url || '').split('?')[0];
+  if (p === '/info') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify({ app: 'talksync', version: VERSION, nameUrl: nameUrl(), ipUrl: ipUrl(), mdns: mdnsOn }));
+    return;
+  }
+  if (p === '/qr.svg') {
+    if (!qrSvg) {
+      res.writeHead(503).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-cache' });
+    res.end(qrSvg);
+    return;
+  }
+  serveStatic(req, res);
+}
+
 const { key, cert } = loadOrCreateCert();
-const httpsServer = https.createServer({ key, cert }, serveStatic);
+const httpsServer = https.createServer({ key, cert }, handleRequest);
 
 // HTTP: em "localhost" serve o app direto (o navegador já trata localhost como
 // seguro, então o microfone funciona sem aviso de certificado). Vindo de outro
 // aparelho da rede, redireciona para o HTTPS.
 const isLocalHost = (req) => /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host || '');
 const httpServer = http.createServer((req, res) => {
-  if (isLocalHost(req)) return serveStatic(req, res);
-  const host = (req.headers.host || 'localhost').replace(/:\d+$/, '');
-  res.writeHead(301, { Location: `https://${host}:${HTTPS_PORT}${req.url}` }).end();
+  if (isLocalHost(req)) return handleRequest(req, res);
+  const host = (req.headers.host || MDNS_NAME).replace(/:\d+$/, '');
+  res.writeHead(301, { Location: `https://${host}${portSuffix()}${req.url}` }).end();
 });
+
+// Uma porta, dois protocolos: olha o primeiro byte da conexão.
+// 0x16 = início de um "handshake" TLS (HTTPS); qualquer outra coisa = HTTP.
+function createSniffer() {
+  return net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.setTimeout(15000, () => socket.destroy());
+    socket.once('data', (buf) => {
+      socket.setTimeout(0);
+      socket.pause();
+      socket.unshift(buf);
+      (buf[0] === 0x16 ? httpsServer : httpServer).emit('connection', socket);
+      process.nextTick(() => socket.resume());
+    });
+  });
+}
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 function onUpgrade(req, socket, head) {
@@ -320,32 +390,157 @@ function openBrowser(url) {
   exec(cmd, () => {});
 }
 
-httpsServer.on('error', (e) => {
-  if (e.code === 'EADDRINUSE') {
-    fatal(`A porta ${HTTPS_PORT} já está em uso. O TalkSync já está aberto em outra janela?`);
-  } else {
-    fatal(`Não foi possível iniciar o servidor: ${e.message}`);
-  }
-});
+function listenOn(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (e) => {
+      server.off('listening', onListening);
+      reject(e);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '0.0.0.0');
+  });
+}
 
-httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+// já tem um TalkSync respondendo nesta porta?
+function isTalkSyncOn(port) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      { host: '127.0.0.1', port, path: '/info', rejectUnauthorized: false, timeout: 1500 },
+      (res) => {
+        let body = '';
+        res.on('data', (d) => (body += d));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body).app === 'talksync');
+          } catch {
+            resolve(false);
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => req.destroy());
+  });
+}
+
+// ---------- mDNS: responde "talksync.local" com o IP deste PC ----------
+
+let mdnsOn = false;
+function startMdns() {
+  let mdns;
+  try {
+    mdns = require('multicast-dns')({ reuseAddr: true, loopback: true });
+  } catch (e) {
+    console.warn(`  Aviso: não deu para anunciar ${MDNS_NAME} (${e.message}).`);
+    return;
+  }
+  mdns.on('error', (e) => {
+    if (mdnsOn) console.warn(`  Aviso: falha no anúncio ${MDNS_NAME} (${e.code || e.message}).`);
+    mdnsOn = false;
+  });
+  mdns.on('ready', () => (mdnsOn = true));
+  mdns.on('query', (query, rinfo) => {
+    const asked = query.questions.some(
+      (q) => q.name.toLowerCase() === MDNS_NAME && (q.type === 'A' || q.type === 'ANY')
+    );
+    if (!asked) return;
+    const answers = addressesFor(rinfo.address).map((ip) => ({
+      name: MDNS_NAME,
+      type: 'A',
+      ttl: 120,
+      flush: true,
+      data: ip,
+    }));
+    if (!answers.length) return;
+    mdns.respond({ answers }); // para a rede toda (multicast)
+    mdns.respond({ answers }, { port: rinfo.port, address: rinfo.address }); // e direto para quem perguntou
+  });
+  mdnsOn = true;
+}
+
+// QR code em texto para a janela preta: blocos claros = fundo, espaços = módulos escuros.
+// Usa meio-blocos (▀ ▄ █) para caber duas linhas do QR em cada linha do terminal.
+function terminalQr(modules) {
+  const size = modules.size;
+  const quiet = 2;
+  const dark = (x, y) => x >= 0 && y >= 0 && x < size && y < size && modules.get(y, x);
+  const lines = [];
+  for (let y = -quiet; y < size + quiet; y += 2) {
+    let line = '';
+    for (let x = -quiet; x < size + quiet; x++) {
+      const top = !dark(x, y);
+      const bottom = !dark(x, y + 1);
+      line += top && bottom ? '█' : top ? '▀' : bottom ? '▄' : ' ';
+    }
+    lines.push('    ' + line);
+  }
+  return lines.join('\n') + '\n';
+}
+
+// ---------- inicialização ----------
+
+async function main() {
+  // porta principal
+  const mainServer = createSniffer();
+  for (const port of MAIN_PORTS) {
+    try {
+      await listenOn(mainServer, port);
+      PORT = port;
+      break;
+    } catch (e) {
+      if (e.code === 'EADDRINUSE' && (await isTalkSyncOn(port))) {
+        return fatal('O TalkSync já está aberto em outra janela.');
+      }
+      if (port === MAIN_PORTS[MAIN_PORTS.length - 1]) {
+        return fatal(`Não foi possível usar a porta ${port}: ${e.code || e.message}`);
+      }
+    }
+  }
+
+  // porta 80 (opcional): quem digitar só "talksync.local" cai aqui e é levado ao HTTPS
+  let localUrl = `http://localhost${portSuffix() || ':443'}`;
+  if (REDIRECT_PORT && REDIRECT_PORT !== PORT) {
+    try {
+      await listenOn(createSniffer(), REDIRECT_PORT);
+      localUrl = REDIRECT_PORT === 80 ? 'http://localhost' : `http://localhost:${REDIRECT_PORT}`;
+    } catch {
+      /* porta 80 ocupada: tudo bem, é só um atalho */
+    }
+  }
+
+  startMdns();
+
+  let qrText = '';
+  try {
+    const QRCode = require('qrcode');
+    qrSvg = await QRCode.toString(ipUrl(), { type: 'svg', margin: 2, color: { dark: '#0E1013', light: '#FFFFFF' } });
+    qrText = terminalQr(QRCode.create(ipUrl(), { errorCorrectionLevel: 'L' }).modules);
+  } catch {
+    /* sem QR code: segue sem */
+  }
+
   if (process.platform === 'win32') process.title = 'TalkSync — servidor';
   console.log('\n  ===============================================');
   console.log(`   TalkSync v${VERSION} rodando! Deixe esta janela aberta.`);
   console.log('   Para desligar, feche a janela.');
   console.log('  ===============================================\n');
-  console.log('  Abra no celular ou em outro PC da mesma rede:');
-  for (const ip of lanAddresses()) console.log(`    https://${ip}:${HTTPS_PORT}`);
-  console.log('\n  No primeiro acesso o navegador avisa que o certificado não é confiável:');
+  console.log('  No celular ou em outro PC da mesma rede, digite:\n');
+  console.log(`      ${nameUrl()}\n`);
+  if (qrText) {
+    console.log('  ou aponte a câmera do celular para o QR code:\n');
+    console.log(qrText);
+  }
+  console.log(`  Se "${MDNS_NAME}" não abrir (alguns Android antigos), use: ${ipUrl()}`);
+  console.log(`  Neste PC: ${localUrl}\n`);
+  console.log('  No primeiro acesso o navegador avisa que o certificado não é confiável:');
   console.log('  clique em "Avançado" > "Continuar" (é o certificado deste próprio servidor).\n');
 
-  httpServer
-    .on('error', (e) => {
-      console.warn(`  Aviso: porta ${HTTP_PORT} indisponível (${e.code}). Neste PC use https://localhost:${HTTPS_PORT}\n`);
-      if (sea) openBrowser(`https://localhost:${HTTPS_PORT}`);
-    })
-    .listen(HTTP_PORT, '0.0.0.0', () => {
-      console.log(`  Neste PC: http://localhost:${HTTP_PORT}\n`);
-      if (sea) openBrowser(`http://localhost:${HTTP_PORT}`);
-    });
-});
+  if (sea) openBrowser(localUrl);
+}
+
+main().catch((e) => fatal('Não foi possível iniciar o servidor: ' + (e && e.message ? e.message : e)));

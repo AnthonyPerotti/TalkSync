@@ -722,6 +722,31 @@ $('unlockBtn').addEventListener('click', () => {
   for (const p of S.peers.values()) p.audio && p.audio.play().catch(() => {});
   $('unlockBtn').hidden = true;
 });
+let inviteInfo = null;
+$('inviteBtn').addEventListener('click', async () => {
+  const panel = $('invitePanel');
+  panel.hidden = !panel.hidden;
+  $('inviteBtn').setAttribute('aria-expanded', String(!panel.hidden));
+  if (panel.hidden) return;
+  try {
+    inviteInfo = await (await fetch('/info', { cache: 'no-store' })).json();
+    $('nameUrl').textContent = inviteInfo.nameUrl;
+    $('ipUrl').textContent = inviteInfo.ipUrl;
+    $('qrImg').src = '/qr.svg?' + Date.now();
+  } catch {
+    $('nameUrl').textContent = location.origin;
+  }
+});
+$('copyBtn').addEventListener('click', async () => {
+  const text = inviteInfo ? inviteInfo.nameUrl : location.origin;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Endereço copiado');
+  } catch {
+    toast(text);
+  }
+});
+
 $('createForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const name = $('roomInput').value.trim();

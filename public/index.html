@@ -59,11 +59,28 @@
       <h1>Salas</h1>
       <p class="muted">Olá, <span id="helloName"></span>. Entre em uma sala para falar com quem está nela.</p>
     </div>
+    <div class="row">
+    <button type="button" class="btn subtle" id="inviteBtn" aria-expanded="false">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3M21 14v.01M14 21h7v-4M17 21v.01"/></svg>
+      Convidar pessoas
+    </button>
     <button type="button" class="btn subtle" id="profileBtn">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
       Nome e dispositivos
     </button>
+    </div>
   </div>
+
+  <section class="card invite" id="invitePanel" hidden>
+    <img id="qrImg" alt="QR code com o endereço do TalkSync" width="180" height="180">
+    <div class="invite-text">
+      <h2>Chame outras pessoas</h2>
+      <p class="muted">No celular ou em outro PC conectado na mesma rede, aponte a câmera para o QR code ou digite:</p>
+      <p class="big-url" id="nameUrl"></p>
+      <p class="hint">Se esse endereço não abrir (alguns Android antigos), use <b id="ipUrl"></b></p>
+      <button type="button" class="btn subtle" id="copyBtn">Copiar endereço</button>
+    </div>
+  </section>
 
   <form class="card create-room" id="createForm">
     <label class="field grow">Nova sala

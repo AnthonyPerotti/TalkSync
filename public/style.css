@@ -84,6 +84,12 @@ input[type="range"] { height: 24px; padding: 0; background: none; border: 0; acc
 .meter i.lit { background: var(--accent); }
 .meter i.hot { background: var(--warn); }
 
+/* ---- convidar ---- */
+.invite { display: flex; flex-wrap: wrap; gap: 20px; align-items: center; }
+.invite img { width: 180px; height: 180px; border-radius: 10px; background: #fff; flex: none; }
+.invite-text { flex: 1 1 260px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.big-url { font-family: var(--display); font-size: 22px; font-weight: 700; color: var(--accent); overflow-wrap: anywhere; }
+
 /* ---- salas ---- */
 .create-room { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; padding: 14px; }
 .room-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }

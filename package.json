@@ -12,6 +12,8 @@
     "node": ">=18"
   },
   "dependencies": {
+    "multicast-dns": "7.2.5",
+    "qrcode": "1.5.4",
     "selfsigned": "^2.4.1",
     "ws": "^8.18.0"
   },

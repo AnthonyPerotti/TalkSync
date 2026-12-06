@@ -14,8 +14,14 @@ O áudio vai direto entre os aparelhos (WebRTC). O servidor só entrega o site e
 
 1. Copie o **`TalkSync.exe`** para o PC que vai ser o servidor (não precisa instalar nada, nem o Node).
 2. Dê dois cliques. Abre uma janela preta com os endereços e o navegador abre sozinho no TalkSync.
-3. Nos celulares e nos outros PCs da mesma rede, abra o endereço mostrado na janela, por exemplo `https://192.168.0.12:41443`.
+3. Nos celulares e nos outros PCs da mesma rede, digite **`https://talksync.local`** ou aponte a câmera para o QR code que aparece na janela (ou no botão **Convidar pessoas** do site).
 4. Deixe a janela aberta enquanto usarem. Para desligar, feche a janela.
+
+### Endereço sem IP: `talksync.local`
+
+O servidor se anuncia na rede local pelo nome `talksync.local` (mDNS, o mesmo sistema que impressoras e Chromecast usam). Funciona em iPhone, Mac e Windows 10/11; em alguns Android antigos o nome `.local` não abre: nesse caso use o QR code, que leva direto ao IP, ou o endereço com IP mostrado na janela.
+
+Para usar outro nome (por exemplo, duas redes com dois servidores), defina a variável `TALKSYNC_HOST`: `TALKSYNC_HOST=recepcao` vira `https://recepcao.local`.
 
 Na primeira vez o Windows pode mostrar:
 - **"O Windows protegeu o computador" (SmartScreen):** clique em **Mais informações → Executar assim mesmo**. Aparece porque o executável não tem assinatura digital.
@@ -43,7 +49,7 @@ O ícone do executável é o `assets/icon.ico`. Para trocar, substitua esse arqu
 npm start
 ```
 
-Neste PC abra `http://localhost:41080`; nos outros aparelhos, o endereço `https://` mostrado no terminal.
+Neste PC abra `http://localhost`; nos outros aparelhos, o endereço `https://` mostrado no terminal.
 
 ### Aviso de certificado (normal)
 
@@ -53,8 +59,11 @@ Se o Windows perguntar sobre o Firewall na primeira execução, permita o acesso
 
 ### Portas
 
-- `41443` — HTTPS (o site de verdade). Mude com a variável `PORT`.
-- `41080` — HTTP: em `localhost` abre o site direto; vindo de outro aparelho, redireciona para o HTTPS. Mude com `HTTP_PORT`.
+- **`443`** — porta principal, a padrão do HTTPS, por isso o endereço não precisa de `:porta`. Ela aceita HTTPS e HTTP ao mesmo tempo: em `localhost` o HTTP abre o site direto (sem aviso de certificado); vindo de outro aparelho, redireciona para o HTTPS. Se a 443 estiver ocupada por outro programa, o TalkSync usa a **`41443`** e mostra o endereço com a porta (`https://talksync.local:41443`).
+- **`80`** — opcional, só para quem digitar o endereço sem `https://`: redireciona para o HTTPS. Se estiver ocupada, é ignorada.
+- **`5353/UDP`** — anúncio do nome `talksync.local` (mDNS).
+
+Para forçar outras portas, use as variáveis `PORT` (principal) e `HTTP_PORT` (redirecionamento):
 
 ```powershell
 $env:PORT = '42443'; npm start
