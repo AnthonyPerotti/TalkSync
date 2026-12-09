@@ -20,6 +20,7 @@ const SPEAK_THRESHOLD = 0.035;
 const S = {
   ws: null,
   myId: null,
+  token: null, // para retomar a sessão depois de uma queda
   connected: false,
   screen: 'login',
   editingProfile: false,
@@ -140,6 +141,9 @@ async function setMicrophone(deviceId) {
   const old = S.localStream;
   S.localStream = stream;
   const track = stream.getAudioTracks()[0];
+  // o sistema tomou o microfone (ligação telefônica, outro app, iPhone bloqueado)?
+  // reabre sozinho assim que der
+  if (track) track.addEventListener('ended', () => { if (S.localStream === stream) reopenMicSoon(); });
   const settingsId = track && track.getSettings ? track.getSettings().deviceId : '';
   S.micId = deviceId || settingsId || '';
   if (S.micId) store.set('mic', S.micId);
@@ -153,6 +157,18 @@ async function setMicrophone(deviceId) {
   }
   if (old) old.getTracks().forEach((t) => t.stop());
   await refreshDevices();
+}
+
+let reopenTimer = null;
+function reopenMicSoon() {
+  clearTimeout(reopenTimer);
+  reopenTimer = setTimeout(async () => {
+    const t = S.localStream && S.localStream.getAudioTracks()[0];
+    if (t && t.readyState === 'live') return;
+    await setMicrophone(S.micId);
+    const t2 = S.localStream && S.localStream.getAudioTracks()[0];
+    if (!t2 || t2.readyState !== 'live') reopenMicSoon(); // ainda ocupado: tenta de novo
+  }, 1500);
 }
 
 async function refreshDevices() {
@@ -219,33 +235,72 @@ function applyTrackState() {
 
 // ================= conexão com o servidor =================
 
-let reconnectDelay = 1000;
+// A conexão com o servidor só serve para combinar as ligações. Se ela cair, o
+// áudio (que vai direto entre os aparelhos) continua; ao voltar, retomamos a
+// mesma sessão com o token que o servidor deu.
+let reconnectDelay = 500;
+let reconnectTimer = null;
+let pingSentAt = 0; // 0 = nenhum ping esperando resposta
+let outbox = []; // mensagens feitas sem conexão, enviadas quando ela voltar
+
 function connect() {
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (S.ws && S.ws.readyState <= 1) return; // já conectando ou conectado
+  let url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
+  if (S.myId && S.token) url += `?resume=${encodeURIComponent(S.myId)}&token=${encodeURIComponent(S.token)}`;
+  const ws = new WebSocket(url);
   S.ws = ws;
-  setConn('wait', 'Conectando…');
+  pingSentAt = 0;
+  if (!S.connected) setConn('wait', 'Conectando…');
   ws.onopen = () => {
-    reconnectDelay = 1000;
-    S.connected = true;
-    setConn('on', 'Conectado · ' + location.host);
+    reconnectDelay = 500;
   };
   ws.onmessage = (ev) => {
+    pingSentAt = 0; // qualquer mensagem prova que a conexão está viva
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     onMessage(msg);
   };
-  ws.onclose = () => {
-    S.connected = false;
-    setConn('off', 'Sem conexão · tentando de novo…');
-    if (S.roomId) {
-      S.wantRoomId = S.roomId;
-      closeAllPeers();
-      S.roomId = null;
-    }
-    setTimeout(connect, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, 10000);
-  };
+  ws.onclose = () => connectionLost(ws);
 }
+
+function connectionLost(ws) {
+  if (ws !== S.ws) return;
+  ws.onclose = ws.onmessage = ws.onopen = null;
+  S.ws = null;
+  S.connected = false;
+  setConn('off', S.roomId ? 'Sem conexão com o servidor · o áudio continua, reconectando…' : 'Sem conexão · tentando de novo…');
+  for (const p of S.peers.values()) updateTile(p);
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+}
+
+// Conexão que "morre calada" (Wi-Fi caiu sem avisar): manda ping e, se não
+// vier resposta em 8 s, desiste dela e abre outra.
+setInterval(() => {
+  const ws = S.ws;
+  if (!ws || ws.readyState !== 1) return;
+  if (pingSentAt && Date.now() - pingSentAt > 8000) {
+    try { ws.close(); } catch { /* nada */ }
+    connectionLost(ws);
+    return;
+  }
+  if (!pingSentAt) {
+    pingSentAt = Date.now();
+    ws.send(JSON.stringify({ t: 'ping' }));
+  }
+}, 4000);
+
+// voltou a rede ou o app voltou para a frente: tenta na hora, sem esperar
+function reconnectNow() {
+  if (!S.ws) { reconnectDelay = 500; connect(); }
+}
+window.addEventListener('online', reconnectNow);
+window.addEventListener('pageshow', reconnectNow);
+// fechou a aba de propósito: avisa para sair da sala na hora
+window.addEventListener('pagehide', (e) => { if (!e.persisted) send({ t: 'bye' }); });
 
 function setConn(state, text) {
   $('connDot').className = 'dot' + (state === 'on' ? ' on' : state === 'off' ? ' off' : '');
@@ -253,18 +308,68 @@ function setConn(state, text) {
 }
 
 function send(msg) {
-  if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(msg));
+  if (S.connected && S.ws && S.ws.readyState === 1) {
+    S.ws.send(JSON.stringify(msg));
+  } else if (!['ping', 'join', 'leave', 'hello', 'bye'].includes(msg.t)) {
+    outbox.push(msg);
+    if (outbox.length > 300) outbox.shift();
+  }
+}
+
+function onWelcome(msg) {
+  if (msg.version) $('version').textContent = 'v' + msg.version;
+  S.token = msg.token;
+  S.connected = true;
+  setConn('on', 'Conectado · ' + location.host);
+  if (msg.resumed) {
+    // mesma sessão de antes: manda o que ficou pendente e confere a sala
+    for (const m of outbox.splice(0)) send(m);
+    send({ t: 'state', muted: S.selfMuted });
+    syncRoom(msg.roomId, msg.peers || []);
+    return;
+  }
+  // sessão nova (o servidor reiniciou ou ficamos fora tempo demais): começa do zero
+  outbox = [];
+  S.myId = msg.id;
+  if (S.roomId) {
+    S.wantRoomId = S.roomId;
+    closeAllPeers();
+    S.roomId = null;
+  }
+  if (S.screen !== 'login' && S.name) {
+    send({ t: 'hello', name: S.name, muted: S.selfMuted });
+    if (S.wantRoomId) send({ t: 'join', roomId: S.wantRoomId });
+  }
+}
+
+// depois de retomar a sessão: o que o servidor diz x o que temos aqui
+function syncRoom(roomId, peers) {
+  if (roomId !== S.roomId) {
+    if (!S.roomId) { send({ t: 'leave' }); return; } // saímos da sala enquanto estávamos sem conexão
+    closeAllPeers(); // estamos em outra sala: entra de novo nela
+    S.wantRoomId = S.roomId;
+    S.roomId = null;
+    send({ t: 'join', roomId: S.wantRoomId });
+    return;
+  }
+  if (!roomId) return;
+  const ids = new Set(peers.map((p) => p.id));
+  for (const id of [...S.peers.keys()]) if (!ids.has(id)) removePeer(id);
+  for (const info of peers) {
+    const p = S.peers.get(info.id);
+    if (!p) { addPeer(info); continue; }
+    p.name = info.name;
+    p.remoteMuted = !!info.muted;
+    p.offline = !!info.offline;
+    updateTile(p);
+    checkPeer(p, true);
+  }
 }
 
 function onMessage(msg) {
   switch (msg.t) {
     case 'welcome':
-      S.myId = msg.id;
-      if (msg.version) $('version').textContent = 'v' + msg.version;
-      if (S.screen !== 'login' && S.name) {
-        send({ t: 'hello', name: S.name, muted: S.selfMuted });
-        if (S.wantRoomId) send({ t: 'join', roomId: S.wantRoomId });
-      }
+      onWelcome(msg);
       break;
     case 'rooms':
       S.rooms = msg.rooms;
@@ -279,7 +384,8 @@ function onMessage(msg) {
       onJoined(msg.roomId, msg.peers);
       break;
     case 'peer-joined':
-      addPeer(msg.peer, false);
+      if (!S.roomId) break;
+      addPeer(msg.peer);
       toast(`${msg.peer.name} entrou na sala`);
       break;
     case 'peer-left': {
@@ -290,7 +396,14 @@ function onMessage(msg) {
     }
     case 'peer-updated': {
       const p = S.peers.get(msg.peer.id);
-      if (p) { p.name = msg.peer.name; p.remoteMuted = msg.peer.muted; updateTile(p); }
+      if (p) {
+        p.name = msg.peer.name;
+        p.remoteMuted = msg.peer.muted;
+        const wasOffline = p.offline;
+        p.offline = !!msg.peer.offline;
+        updateTile(p);
+        if (wasOffline && !p.offline) checkPeer(p, true); // voltou: religa se precisar
+      }
       break;
     }
     case 'signal':
@@ -304,81 +417,180 @@ function onMessage(msg) {
 
 // ================= WebRTC =================
 
-function addPeer(info, initiator) {
+// Regras para as ligações nunca ficarem presas em "Conectando…":
+// - Em cada par, só UM lado faz as ofertas (o de id menor). Assim os dois nunca
+//   ligam ao mesmo tempo um para o outro, o que embaralhava a negociação.
+// - Os DOIS lados vigiam a ligação. Se ela não conecta ou fica instável, quem
+//   faz as ofertas religa; o outro lado pede para ele religar.
+// - Se religar não resolver, a ligação é refeita do zero ("geração" nova). As
+//   mensagens de uma geração antiga são ignoradas.
+const CONNECT_TIMEOUT = 8000; // nunca conectou em 8 s: tenta de novo
+const UNSTABLE_TIMEOUT = 3000; // instável por 3 s: tenta religar
+const RESTARTS_BEFORE_RESET = 2;
+
+function pcState(pc) {
+  if (pc.connectionState) return pc.connectionState;
+  const s = pc.iceConnectionState; // navegadores antigos
+  return s === 'checking' ? 'connecting' : s === 'completed' ? 'connected' : s;
+}
+
+function addPeer(info) {
   if (S.peers.has(info.id)) return S.peers.get(info.id);
-  const pc = new RTCPeerConnection({ iceServers: [] }); // rede local: não precisa de STUN/TURN
   const p = {
     id: info.id,
     name: info.name,
     remoteMuted: !!info.muted,
-    pc,
+    offline: !!info.offline,
+    offerer: S.myId < info.id,
+    gen: 0,
+    pc: null,
     audio: null,
     analyser: null,
     pending: [],
     localMuted: false,
     volume: S.volumes[info.name] ?? 100,
     speaking: false,
-    state: 'connecting',
+    state: 'new',
+    badSince: Date.now(),
+    lastTry: 0,
+    lastOfferAt: 0,
+    tries: 0,
     tile: null,
   };
   S.peers.set(info.id, p);
-
-  if (S.localStream && S.localStream.getAudioTracks().length) {
-    for (const t of S.localStream.getAudioTracks()) pc.addTrack(t, S.localStream);
-  } else {
-    pc.addTransceiver('audio', { direction: 'recvonly' }); // entrou só para ouvir
-  }
-
-  pc.onicecandidate = (e) => {
-    if (e.candidate) send({ t: 'signal', to: p.id, data: { candidate: e.candidate } });
-  };
-  pc.ontrack = (e) => attachRemote(p, e.streams[0] || new MediaStream([e.track]));
-  pc.onconnectionstatechange = () => {
-    p.state = pc.connectionState;
-    updateTile(p);
-    if (pc.connectionState === 'failed' && initiator) {
-      pc.restartIce && pc.restartIce();
-      makeOffer(p, true);
-    }
-  };
-
-  if (initiator) makeOffer(p);
+  setupPc(p);
+  if (p.offerer) makeOffer(p);
   renderTiles();
   return p;
 }
 
+function setupPc(p) {
+  const pc = new RTCPeerConnection({ iceServers: [] }); // rede local: não precisa de STUN/TURN
+  p.pc = pc;
+  p.pending = [];
+  p.state = 'new';
+  const track = S.localStream && S.localStream.getAudioTracks()[0];
+  if (track) pc.addTrack(track, S.localStream);
+  else if (p.offerer) pc.addTransceiver('audio', { direction: 'recvonly' }); // entrou só para ouvir
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate && pc === p.pc) sendSignal(p, { candidate: e.candidate });
+  };
+  pc.ontrack = (e) => {
+    if (pc === p.pc) attachRemote(p, e.streams[0] || new MediaStream([e.track]));
+  };
+  pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => {
+    if (pc !== p.pc) return;
+    const st = pcState(pc);
+    if (st === p.state) return;
+    p.state = st;
+    if (st === 'connected') { p.badSince = 0; p.tries = 0; }
+    else if (!p.badSince) p.badSince = Date.now();
+    updateTile(p);
+    if (st === 'failed') checkPeer(p, true);
+  };
+}
+
+// refaz a ligação do zero, numa geração nova
+function rebuildPc(p, gen) {
+  try { p.pc.close(); } catch { /* já fechada */ }
+  p.gen = gen;
+  p.tries = 0;
+  p.badSince = Date.now();
+  setupPc(p);
+  updateTile(p);
+}
+
+function sendSignal(p, data) {
+  send({ t: 'signal', to: p.id, data: { ...data, gen: p.gen } });
+}
+
 async function makeOffer(p, iceRestart = false) {
+  const pc = p.pc;
   try {
-    const offer = await p.pc.createOffer({ iceRestart });
-    await p.pc.setLocalDescription(offer);
-    send({ t: 'signal', to: p.id, data: { sdp: p.pc.localDescription } });
+    // uma oferta anterior ficou sem resposta (mensagem perdida)? descarta
+    if (pc.signalingState === 'have-local-offer') await pc.setLocalDescription({ type: 'rollback' });
+    if (pc.signalingState !== 'stable' || pc !== p.pc) return;
+    const offer = await pc.createOffer({ iceRestart });
+    if (pc !== p.pc) return;
+    await pc.setLocalDescription(offer);
+    p.lastOfferAt = Date.now();
+    sendSignal(p, { sdp: pc.localDescription });
   } catch (e) {
-    console.warn('offer falhou', e);
+    console.warn('oferta falhou', e);
   }
 }
+
+// vigia cada ligação e religa a que não estiver bem
+function checkPeer(p, now = false) {
+  const st = pcState(p.pc);
+  if (st !== p.state) { p.state = st; updateTile(p); }
+  if (st === 'connected') return;
+  if (!S.connected || p.offline) return; // sem como combinar agora: tenta quando a conexão voltar
+  const t = Date.now();
+  if (!p.badSince) p.badSince = t;
+  if (!now) {
+    const limit = st === 'new' || st === 'connecting' ? CONNECT_TIMEOUT : UNSTABLE_TIMEOUT;
+    if (t - p.badSince < limit) return;
+    if (t - p.lastTry < Math.min(3000 + 2000 * p.tries, 10000)) return; // dá tempo para a tentativa anterior
+  } else if (t - p.lastTry < 1500) {
+    return;
+  }
+  p.lastTry = t;
+  p.tries++;
+  if (st === 'closed') p.tries = RESTARTS_BEFORE_RESET + 1; // fechada: só refazendo do zero
+  if (p.tries > RESTARTS_BEFORE_RESET) {
+    rebuildPc(p, p.gen + 1);
+    p.lastTry = t;
+  }
+  if (p.offerer) makeOffer(p, true);
+  else sendSignal(p, { restart: true }); // pede para o outro lado religar
+}
+
+setInterval(() => {
+  for (const p of S.peers.values()) checkPeer(p);
+}, 2000);
 
 async function onSignal(from, data) {
   if (!S.roomId) return;
   let p = S.peers.get(from);
   if (!p) {
     const member = currentRoom()?.members.find((m) => m.id === from);
-    p = addPeer({ id: from, name: member ? member.name : '…', muted: member?.muted }, false);
+    p = addPeer({ id: from, name: member ? member.name : '…', muted: member?.muted });
   }
+  const gen = data.gen || 0;
+  if (gen < p.gen) return; // mensagem de uma ligação que já foi refeita
+  if (gen > p.gen) rebuildPc(p, gen); // o outro lado refez a ligação: refaz também
+  const pc = p.pc;
   try {
-    if (data.sdp) {
-      await p.pc.setRemoteDescription(data.sdp);
-      for (const c of p.pending.splice(0)) await p.pc.addIceCandidate(c).catch(() => {});
+    if (data.restart) {
+      // ignora o pedido se acabamos de mandar uma oferta que ainda está a caminho
+      if (p.offerer && !(pc.signalingState === 'have-local-offer' && Date.now() - p.lastOfferAt < 3000)) makeOffer(p, true);
+    } else if (data.sdp) {
       if (data.sdp.type === 'offer') {
-        await p.pc.setLocalDescription(await p.pc.createAnswer());
-        send({ t: 'signal', to: from, data: { sdp: p.pc.localDescription } });
+        if (p.offerer) return; // não deveria acontecer: quem oferta é sempre o mesmo lado
+        await pc.setRemoteDescription(data.sdp);
+        await flushCandidates(p, pc);
+        const answer = await pc.createAnswer();
+        if (pc !== p.pc) return;
+        await pc.setLocalDescription(answer);
+        sendSignal(p, { sdp: pc.localDescription });
+      } else {
+        if (pc.signalingState !== 'have-local-offer') return; // resposta atrasada, já resolvida
+        await pc.setRemoteDescription(data.sdp);
+        await flushCandidates(p, pc);
       }
     } else if (data.candidate) {
-      if (p.pc.remoteDescription) await p.pc.addIceCandidate(data.candidate).catch(() => {});
+      if (pc.remoteDescription) await pc.addIceCandidate(data.candidate).catch(() => {});
       else p.pending.push(data.candidate);
     }
   } catch (e) {
     console.warn('sinalização falhou', e);
   }
+}
+
+async function flushCandidates(p, pc) {
+  for (const c of p.pending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
 }
 
 function attachRemote(p, stream) {
@@ -453,6 +665,7 @@ function renderRooms() {
 function joinRoom(id) {
   audioCtx();
   if (S.roomId === id) { showScreen('room'); return; }
+  if (!S.connected) { toast('Sem conexão com o servidor. Tente de novo em instantes.'); return; }
   send({ t: 'join', roomId: id });
 }
 
@@ -467,8 +680,9 @@ function onJoined(roomId, peers) {
   $('settingsBtn').setAttribute('aria-expanded', 'false');
   showScreen('room');
   renderTiles();
-  for (const info of peers) addPeer(info, true); // quem chega liga para quem já estava
+  for (const info of peers) addPeer(info);
   keepAwake(true);
+  mediaSession(true);
 }
 
 function leaveRoom() {
@@ -477,6 +691,7 @@ function leaveRoom() {
   S.roomId = null;
   S.wantRoomId = null;
   keepAwake(false);
+  mediaSession(false);
   showScreen('lobby');
   renderRooms();
 }
@@ -492,9 +707,39 @@ async function keepAwake(on) {
     }
   } catch { /* não suportado */ }
 }
+// Tela desligada / app em segundo plano: a chamada continua (o áudio e o
+// microfone seguem ativos). Ao voltar para a frente, conferimos se o sistema
+// não pausou nada no caminho e retomamos o que for preciso.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S.screen === 'room') keepAwake(true);
+  if (document.visibilityState !== 'visible') return;
+  reconnectNow();
+  if (S.screen !== 'room') return;
+  keepAwake(true);
+  if (S.audioCtx && S.audioCtx.state !== 'running') S.audioCtx.resume().catch(() => {});
+  for (const p of S.peers.values()) if (p.audio && p.audio.paused) p.audio.play().catch(() => {});
+  const t = S.localStream && S.localStream.getAudioTracks()[0];
+  if (S.localStream && (!t || t.readyState !== 'live')) reopenMicSoon();
+  for (const p of S.peers.values()) checkPeer(p, true);
 });
+
+// Mostra a chamada na central de mídia / tela de bloqueio do celular. Isso
+// também ajuda o sistema a tratar a página como "em uso" com a tela apagada.
+function mediaSession(on) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    if (on) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: 'TalkSync · ' + ($('roomName').textContent || 'sala'),
+        artist: S.name,
+        artwork: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }],
+      });
+      navigator.mediaSession.playbackState = 'playing';
+    } else {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+    }
+  } catch { /* não suportado */ }
+}
 
 // ================= participantes (dentro da sala) =================
 
@@ -574,8 +819,10 @@ function updateTile(p) {
   t.srLabel.textContent = `Volume de ${p.name}`;
   const muted = p.localMuted || p.remoteMuted;
   let status = 'Em silêncio';
-  if (p.state === 'connecting' || p.state === 'new') status = 'Conectando…';
-  else if (p.state === 'failed' || p.state === 'disconnected') status = 'Sem áudio (reconectando…)';
+  const ok = p.state === 'connected';
+  if (!ok && p.offline) status = 'Sem sinal · esperando voltar…';
+  else if (p.state === 'connecting' || p.state === 'new') status = 'Conectando…';
+  else if (!ok) status = 'Sem áudio (reconectando…)';
   else if (p.localMuted) status = 'Mutado para você';
   else if (p.remoteMuted) status = 'Microfone mutado';
   t.baseStatus = status;

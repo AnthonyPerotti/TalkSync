@@ -174,7 +174,13 @@ function serveStatic(req, res) {
 
 // ---------- estado: clientes e salas ----------
 
-/** @type {Map<string, {id:string, ws:any, name:string, muted:boolean, roomId:string|null}>} */
+// Quem perde a conexão com o servidor (Wi-Fi oscilando, celular com a tela
+// apagada) continua na sala por este tempo. Se voltar dentro do prazo, retoma a
+// mesma sessão e o áudio, que vai direto entre os aparelhos, nem é interrompido.
+const GRACE_MS = 3 * 60 * 1000;
+const MAX_QUEUE = 300; // mensagens de sinalização guardadas para quem está sem conexão
+
+/** @type {Map<string, {id:string, token:string, ws:any, name:string, muted:boolean, roomId:string|null, queue:any[], graceTimer:any}>} */
 const clients = new Map();
 /** @type {Map<string, {id:string, name:string, members:Set<string>}>} */
 const rooms = new Map(); // começa vazio: nenhuma sala criada
@@ -182,11 +188,18 @@ const rooms = new Map(); // começa vazio: nenhuma sala criada
 const cleanText = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 
 function send(client, msg) {
-  if (client && client.ws.readyState === 1) client.ws.send(JSON.stringify(msg));
+  if (!client) return;
+  if (client.ws && client.ws.readyState === 1) {
+    client.ws.send(JSON.stringify(msg));
+  } else if (msg.t === 'signal') {
+    // sem conexão agora: guarda e entrega quando ele voltar
+    client.queue.push(msg);
+    if (client.queue.length > MAX_QUEUE) client.queue.shift();
+  }
 }
 
 function publicPeer(c) {
-  return { id: c.id, name: c.name, muted: c.muted };
+  return { id: c.id, name: c.name, muted: c.muted, offline: !c.ws };
 }
 
 function roomsSnapshot() {
@@ -284,7 +297,24 @@ function handle(c, msg) {
     case 'ping':
       send(c, { t: 'pong' });
       break;
+    case 'bye': // fechou a aba de propósito: sai na hora, sem esperar o prazo
+      removeClient(c);
+      break;
   }
+}
+
+function removeClient(c) {
+  clearTimeout(c.graceTimer);
+  if (!clients.has(c.id)) return;
+  leaveRoom(c);
+  clients.delete(c.id);
+  broadcastRooms();
+}
+
+// avisa a sala que a pessoa ficou sem conexão com o servidor (ou voltou)
+function announceState(c) {
+  if (c.roomId) toRoom(c.roomId, { t: 'peer-updated', peer: publicPeer(c) }, c.id);
+  broadcastRooms();
 }
 
 // ---------- servidores ----------
@@ -348,13 +378,35 @@ function onUpgrade(req, socket, head) {
 httpsServer.on('upgrade', onUpgrade);
 httpServer.on('upgrade', (req, socket, head) => (isLocalHost(req) ? onUpgrade(req, socket, head) : socket.destroy()));
 
-wss.on('connection', (ws) => {
-  const c = { id: crypto.randomUUID(), ws, name: '', muted: false, roomId: null, alive: true };
-  clients.set(c.id, c);
-  send(c, { t: 'welcome', id: c.id, version: VERSION });
+const safeEqual = (a, b) =>
+  typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-  ws.on('pong', () => (c.alive = true));
+wss.on('connection', (ws, req) => {
+  ws.alive = true;
+  ws.on('pong', () => (ws.alive = true));
+
+  // voltando de uma queda? (/ws?resume=<id>&token=<token>)
+  const q = new URL(req.url || '/', 'https://x').searchParams;
+  let c = clients.get(q.get('resume') || '');
+  const resumed = !!c && safeEqual(q.get('token'), c.token);
+  if (resumed) {
+    clearTimeout(c.graceTimer);
+    const old = c.ws;
+    c.ws = ws;
+    if (old) old.terminate(); // a conexão antiga ainda não tinha sido dada como morta
+    const room = c.roomId && rooms.get(c.roomId);
+    const peers = room ? [...room.members].filter((id) => id !== c.id).map((id) => clients.get(id)).filter(Boolean).map(publicPeer) : [];
+    send(c, { t: 'welcome', id: c.id, token: c.token, version: VERSION, resumed: true, roomId: c.roomId, peers });
+    for (const msg of c.queue.splice(0)) send(c, msg);
+    if (c.name) announceState(c);
+  } else {
+    c = { id: crypto.randomUUID(), token: crypto.randomBytes(18).toString('base64url'), ws, name: '', muted: false, roomId: null, queue: [], graceTimer: null };
+    clients.set(c.id, c);
+    send(c, { t: 'welcome', id: c.id, token: c.token, version: VERSION, resumed: false });
+  }
+
   ws.on('message', (raw) => {
+    if (c.ws !== ws) return;
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -364,23 +416,27 @@ wss.on('connection', (ws) => {
     if (msg && typeof msg.t === 'string') handle(c, msg);
   });
   ws.on('close', () => {
-    leaveRoom(c);
-    clients.delete(c.id);
-    broadcastRooms();
+    if (c.ws !== ws) return; // já foi substituída por uma conexão nova
+    c.ws = null;
+    if (!clients.has(c.id)) return;
+    if (!c.name) return removeClient(c); // nem chegou a entrar
+    // fica na sala por um tempo, esperando a pessoa voltar
+    announceState(c);
+    c.graceTimer = setTimeout(() => removeClient(c), GRACE_MS);
   });
 });
 
-// derruba conexões mortas (celular que perdeu o Wi-Fi, aba fechada à força)
+// detecta conexões mortas (celular que perdeu o Wi-Fi, aba fechada à força)
 setInterval(() => {
-  for (const c of clients.values()) {
-    if (!c.alive) {
-      c.ws.terminate();
+  for (const ws of wss.clients) {
+    if (!ws.alive) {
+      ws.terminate();
       continue;
     }
-    c.alive = false;
-    c.ws.ping();
+    ws.alive = false;
+    ws.ping();
   }
-}, 15000);
+}, 10000);
 
 function openBrowser(url) {
   if (process.env.TALKSYNC_NO_BROWSER) return;

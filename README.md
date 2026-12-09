@@ -79,6 +79,13 @@ Cada commit enviado para a branch `main` no GitHub dispara o workflow [`release.
 
 Para começar uma nova série (ex.: `0.2.x` ou `1.0.x`), mude a versão em `package.json` para `0.2.0` ou `1.0.0`; os releases seguintes continuam a partir dela. A versão aparece na janela do servidor e no canto do site.
 
+## Wi-Fi instável e tela desligada
+
+- Se a conexão com o servidor cair (Wi-Fi oscilando), o áudio continua: ele vai direto entre os aparelhos. O app reconecta sozinho e retoma a mesma sessão, sem sair da sala. Quem ficar sem sinal continua na sala por até 3 minutos, marcado como "Sem sinal · esperando voltar…".
+- Cada ligação é vigiada pelos dois lados: se não conectar em 8 s ou ficar instável por 3 s, ela é religada; se isso não resolver, é refeita do zero.
+- **Android (Chrome):** a chamada continua com a tela desligada ou com outro app na frente, com microfone e áudio ativos.
+- **iPhone (Safari):** o iOS pausa o microfone quando a tela bloqueia. Ao desbloquear, o app reabre o microfone sozinho, mas enquanto a tela está bloqueada o iPhone não envia voz.
+
 ## Limitações conhecidas
 
 - **iPhone/iPad (Safari):** o navegador não permite escolher a saída de áudio nem o volume por pessoa; o som sai pelo padrão do aparelho e o volume é o do próprio iPhone.
